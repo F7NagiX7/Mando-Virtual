@@ -10,7 +10,9 @@ public class PadService extends IPadService.Stub {
     private OutputStream out;
     private static final String DESCRIPTOR =
         "5,1,9,5,161,1,5,9,25,1,41,16,21,0,37,1,117,1,149,16,129,2," +
-        "5,1,9,48,9,49,9,50,9,53,21,0,38,255,0,117,8,149,4,129,2,192";
+        "5,1,9,48,9,49,9,50,9,53,21,0,38,255,0,117,8,149,4,129,2," +
+        "5,2,9,197,9,196,21,0,38,255,0,117,8,149,2,129,2," +
+        "5,1,9,57,21,0,37,7,53,0,70,59,1,101,20,117,4,149,1,129,66,117,4,149,1,129,1,101,0,69,0,192";
 
     @Override public synchronized boolean open() {
         if (hid != null && hid.isAlive()) return true;
@@ -28,11 +30,13 @@ public class PadService extends IPadService.Stub {
         }
     }
 
-    @Override public synchronized void report(int buttons, int x, int y) {
+    @Override public synchronized void report(int buttons, int lx, int ly, int rx, int ry,
+                                             int lt, int rt, int hat) {
         if (out == null) return;
         try {
             send("{\"id\":1,\"command\":\"report\",\"report\":[" + (buttons & 255) + "," + ((buttons >> 8) & 255)
-                    + "," + x + "," + y + ",128,128]}");
+                    + "," + lx + "," + ly + "," + rx + "," + ry
+                    + "," + lt + "," + rt + "," + hat + "]}");
         } catch (IOException e) {
             out = null;
         }

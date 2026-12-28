@@ -7,28 +7,46 @@ import android.app.Service;
 import android.content.ComponentName;
 import android.content.Intent;
 import android.content.ServiceConnection;
+import android.content.SharedPreferences;
+import android.content.res.Configuration;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.PixelFormat;
 import android.os.IBinder;
 import android.os.RemoteException;
+import android.util.DisplayMetrics;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowManager;
+import android.widget.Button;
+import android.widget.LinearLayout;
 import android.widget.Toast;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import rikka.shizuku.Shizuku;
 
 public class OverlayService extends Service {
-    private static final int BUTTON_A = 1;
-    private static final int BUTTON_START = 1 << 11;
+    // Todos los controles que se pueden añadir
+    private static final String[] TYPES = {
+        "LS", "RS", "A", "B", "X", "Y", "LB", "RB", "LT", "RT",
+        "L3", "R3", "SELECT", "START", "UP", "DOWN", "LEFT", "RIGHT"
+    };
+    private static final String DEFAULT_LAYOUT =
+        "LS,0.05,0.52,0.38;RS,0.62,0.55,0.34;A,0.86,0.62,0.15;B,0.92,0.45,0.15;X,0.80,0.45,0.15;"
+        + "Y,0.86,0.28,0.15;LT,0.05,0.08,0.15;RT,0.86,0.06,0.15;START,0.55,0.04,0.12";
+
     private WindowManager windows;
-    private final List<View> views = new ArrayList<>();
+    private final List<Control> controls = new ArrayList<>();
+    private Control selected;
+    private View pencil;
+    private LinearLayout panel;
+    private boolean editing = false;
+    private String profile = "android";
+    private float alpha = 0.7f;
     private IPadService pad;
-    private int buttons = 0, x = 128, y = 128;
     private Shizuku.UserServiceArgs args;
 
     private final ServiceConnection connection = new ServiceConnection() {
@@ -51,92 +69,334 @@ public class OverlayService extends Service {
                 .setSmallIcon(android.R.drawable.ic_media_play).build());
         windows = getSystemService(WindowManager.class);
         args = new Shizuku.UserServiceArgs(new ComponentName(getPackageName(), PadService.class.getName()))
-                .daemon(false).processNameSuffix("pad").version(1);
+                .daemon(false).processNameSuffix("pad").version(2);
         Shizuku.bindUserService(args, connection);
-        add(new Stick(), 360, Gravity.BOTTOM | Gravity.START, 80, 60);
-        add(new Key("A", BUTTON_A), 180, Gravity.BOTTOM | Gravity.END, 120, 120);
-        add(new Key("START", BUTTON_START), 140, Gravity.TOP | Gravity.END, 80, 40);
     }
 
-    private void add(View view, int size, int gravity, int dx, int dy) {
-        WindowManager.LayoutParams p = new WindowManager.LayoutParams(size, size,
+    @Override public int onStartCommand(Intent intent, int flags, int startId) {
+        if (intent != null && intent.getStringExtra("profile") != null) profile = intent.getStringExtra("profile");
+        clear();
+        load();
+        showPencil();
+        return START_NOT_STICKY;
+    }
+
+    // ---------- Guardar y cargar ----------
+
+    private SharedPreferences prefs() { return getSharedPreferences("layouts", MODE_PRIVATE); }
+
+    private void load() {
+        alpha = prefs().getFloat(profile + "_alpha", 0.7f);
+        String saved = prefs().getString(profile, DEFAULT_LAYOUT);
+        for (String item : saved.split(";")) {
+            String[] f = item.split(",");
+            if (f.length == 4) add(f[0], Float.parseFloat(f[1]), Float.parseFloat(f[2]), Float.parseFloat(f[3]));
+        }
+    }
+
+    private void save() {
+        StringBuilder out = new StringBuilder();
+        for (Control c : controls) {
+            out.append(String.format(Locale.US, "%s,%.4f,%.4f,%.4f;", c.type, c.fx, c.fy, c.size));
+        }
+        prefs().edit().putString(profile, out.toString()).putFloat(profile + "_alpha", alpha).apply();
+    }
+
+    // ---------- Ventanas ----------
+
+    private WindowManager.LayoutParams params(int w, int h) {
+        WindowManager.LayoutParams p = new WindowManager.LayoutParams(w, h,
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                 PixelFormat.TRANSLUCENT);
-        p.gravity = gravity;
-        p.x = dx;
-        p.y = dy;
-        windows.addView(view, p);
-        views.add(view);
+        p.gravity = Gravity.TOP | Gravity.START;
+        return p;
     }
+
+    /** El tamaño es una fracción del lado corto de la pantalla; la posición, del ancho y alto. */
+    private void place(Control c) {
+        DisplayMetrics m = getResources().getDisplayMetrics();
+        int px = Math.round(c.size * Math.min(m.widthPixels, m.heightPixels));
+        WindowManager.LayoutParams p = (WindowManager.LayoutParams) c.getLayoutParams();
+        p.width = px;
+        p.height = px;
+        p.x = Math.round(c.fx * m.widthPixels);
+        p.y = Math.round(c.fy * m.heightPixels);
+        windows.updateViewLayout(c, p);
+    }
+
+    private Control add(String type, float fx, float fy, float size) {
+        Control c = new Control(type, fx, fy, size);
+        windows.addView(c, params(1, 1));
+        controls.add(c);
+        place(c);
+        return c;
+    }
+
+    private void showPencil() {
+        Button b = button("✎", v -> toggleEdit());
+        b.setAlpha(0.6f);
+        WindowManager.LayoutParams p = params(130, 130);
+        p.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+        windows.addView(b, p);
+        pencil = b;
+    }
+
+    // ---------- Editor ----------
+
+    private void toggleEdit() {
+        editing = !editing;
+        selected = null;
+        for (Control c : controls) c.release();
+        send();
+        if (editing) {
+            showMainPanel();
+            toast("Toca un botón para elegirlo y arrástralo para moverlo");
+        } else {
+            closePanel();
+            save();
+            toast("Diseño guardado");
+        }
+        for (Control c : controls) c.invalidate();
+    }
+
+    private Button button(String text, View.OnClickListener action) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setAllCaps(false);
+        b.setOnClickListener(action);
+        return b;
+    }
+
+    private LinearLayout row(LinearLayout parent) {
+        LinearLayout r = new LinearLayout(this);
+        parent.addView(r);
+        return r;
+    }
+
+    private LinearLayout newPanel() {
+        closePanel();
+        panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setBackgroundColor(Color.argb(230, 30, 30, 30));
+        return panel;
+    }
+
+    private void showPanel() {
+        WindowManager.LayoutParams p = params(WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.WRAP_CONTENT);
+        p.gravity = Gravity.CENTER;
+        windows.addView(panel, p);
+    }
+
+    private void closePanel() {
+        if (panel != null) windows.removeView(panel);
+        panel = null;
+    }
+
+    private void showMainPanel() {
+        LinearLayout root = newPanel();
+        LinearLayout first = row(root);
+        first.addView(button("+ Añadir", v -> showAddPanel()));
+        first.addView(button("Borrar", v -> delete()));
+        first.addView(button("Más grande", v -> resize(1.1f)));
+        first.addView(button("Más chico", v -> resize(0.9f)));
+        LinearLayout second = row(root);
+        second.addView(button("Más visible", v -> fade(0.1f)));
+        second.addView(button("Más transparente", v -> fade(-0.1f)));
+        second.addView(button("Restablecer", v -> reset()));
+        second.addView(button("Guardar", v -> toggleEdit()));
+        showPanel();
+    }
+
+    private void showAddPanel() {
+        LinearLayout root = newPanel();
+        LinearLayout current = null;
+        for (int i = 0; i < TYPES.length; i++) {
+            if (i % 6 == 0) current = row(root);
+            String type = TYPES[i];
+            current.addView(button(type, v -> {
+                selected = add(type, 0.42f, 0.12f, type.endsWith("S") && type.length() == 2 ? 0.34f : 0.15f);
+                for (Control c : controls) c.invalidate();
+                showMainPanel();
+            }));
+        }
+        root.addView(button("Volver", v -> showMainPanel()));
+        showPanel();
+    }
+
+    private void delete() {
+        if (selected == null) { toast("Primero toca un botón"); return; }
+        windows.removeView(selected);
+        controls.remove(selected);
+        selected = null;
+    }
+
+    private void resize(float factor) {
+        if (selected == null) { toast("Primero toca un botón"); return; }
+        selected.size = Math.max(0.08f, Math.min(0.6f, selected.size * factor));
+        place(selected);
+    }
+
+    private void fade(float step) {
+        alpha = Math.max(0.2f, Math.min(1f, alpha + step));
+        for (Control c : controls) c.invalidate();
+    }
+
+    private void reset() {
+        for (Control c : controls) windows.removeView(c);
+        controls.clear();
+        selected = null;
+        prefs().edit().remove(profile).remove(profile + "_alpha").apply();
+        load();
+    }
+
+    // ---------- Estado del mando ----------
 
     private void send() {
         if (pad == null) return;
-        try { pad.report(buttons, x, y); } catch (RemoteException ignored) { }
+        int buttons = 0, lx = 128, ly = 128, rx = 128, ry = 128, lt = 0, rt = 0;
+        boolean up = false, down = false, left = false, right = false;
+        for (Control c : controls) {
+            if (c.type.equals("LS") && c.pressed) { lx = axis(c.kx); ly = axis(c.ky); }
+            if (c.type.equals("RS") && c.pressed) { rx = axis(c.kx); ry = axis(c.ky); }
+            if (!c.pressed) continue;
+            switch (c.type) {
+                case "A": buttons |= 1; break;
+                case "B": buttons |= 1 << 1; break;
+                case "X": buttons |= 1 << 3; break;
+                case "Y": buttons |= 1 << 4; break;
+                case "LB": buttons |= 1 << 6; break;
+                case "RB": buttons |= 1 << 7; break;
+                case "SELECT": buttons |= 1 << 10; break;
+                case "START": buttons |= 1 << 11; break;
+                case "L3": buttons |= 1 << 13; break;
+                case "R3": buttons |= 1 << 14; break;
+                case "LT": lt = 255; break;
+                case "RT": rt = 255; break;
+                case "UP": up = true; break;
+                case "DOWN": down = true; break;
+                case "LEFT": left = true; break;
+                case "RIGHT": right = true; break;
+                default: break;
+            }
+        }
+        try {
+            pad.report(buttons, lx, ly, rx, ry, lt, rt, hat(up, down, left, right));
+        } catch (RemoteException ignored) { }
+    }
+
+    private static int axis(float v) { return Math.round(128 + v * 127); }
+
+    /** 0 = arriba y sigue en sentido horario; 8 = suelto. */
+    private static int hat(boolean up, boolean down, boolean left, boolean right) {
+        if (up) return right ? 1 : left ? 7 : 0;
+        if (down) return right ? 3 : left ? 5 : 4;
+        if (right) return 2;
+        return left ? 6 : 8;
     }
 
     private void toast(String text) {
         Toast.makeText(this, text, Toast.LENGTH_SHORT).show();
     }
 
-    private class Key extends View {
-        private final String label;
-        private final int mask;
+    private class Control extends View {
+        final String type;
+        float fx, fy, size;
+        float kx = 0, ky = 0;
+        boolean pressed = false;
+        private float startX, startY, startFx, startFy;
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        Key(String label, int mask) { super(OverlayService.this); this.label = label; this.mask = mask; }
+
+        Control(String type, float fx, float fy, float size) {
+            super(OverlayService.this);
+            this.type = type;
+            this.fx = fx;
+            this.fy = fy;
+            this.size = size;
+        }
+
+        private boolean stick() { return type.equals("LS") || type.equals("RS"); }
+
+        void release() { pressed = false; kx = 0; ky = 0; }
+
+        private int color(int a, int r, int g, int b) { return Color.argb(Math.round(a * alpha), r, g, b); }
+
         @Override protected void onDraw(Canvas c) {
             float r = getWidth() / 2f;
-            paint.setColor((buttons & mask) != 0 ? Color.argb(200, 80, 200, 120) : Color.argb(110, 255, 255, 255));
+            paint.setColor(editing && selected == this ? color(255, 255, 190, 0)
+                    : stick() ? color(100, 255, 255, 255)
+                    : pressed ? color(255, 80, 200, 120) : color(160, 255, 255, 255));
             c.drawCircle(r, r, r, paint);
-            paint.setColor(Color.BLACK);
+            if (stick()) {
+                paint.setColor(color(230, 255, 255, 255));
+                c.drawCircle(r + kx * r * 0.6f, r + ky * r * 0.6f, r * 0.35f, paint);
+            }
+            paint.setColor(color(255, 0, 0, 0));
             paint.setTextAlign(Paint.Align.CENTER);
-            paint.setTextSize(getWidth() / 4f);
-            c.drawText(label, r, r + getWidth() / 12f, paint);
+            paint.setTextSize(getWidth() / (type.length() > 2 ? 4.5f : 3f));
+            c.drawText(type, r, r + paint.getTextSize() / 3f, paint);
         }
+
         @Override public boolean onTouchEvent(MotionEvent e) {
-            int a = e.getActionMasked();
-            if (a == MotionEvent.ACTION_DOWN) buttons |= mask;
-            else if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) buttons &= ~mask;
-            else return true;
-            send();
+            if (editing) drag(e); else play(e);
             invalidate();
             return true;
         }
-    }
 
-    private class Stick extends View {
-        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private float kx = 0, ky = 0;
-        Stick() { super(OverlayService.this); }
-        @Override protected void onDraw(Canvas c) {
-            float r = getWidth() / 2f;
-            paint.setColor(Color.argb(70, 255, 255, 255));
-            c.drawCircle(r, r, r, paint);
-            paint.setColor(Color.argb(170, 255, 255, 255));
-            c.drawCircle(r + kx * r * 0.6f, r + ky * r * 0.6f, r * 0.35f, paint);
+        private void drag(MotionEvent e) {
+            DisplayMetrics m = getResources().getDisplayMetrics();
+            if (e.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                selected = this;
+                startX = e.getRawX();
+                startY = e.getRawY();
+                startFx = fx;
+                startFy = fy;
+                for (Control other : controls) other.invalidate();
+            } else if (e.getActionMasked() == MotionEvent.ACTION_MOVE) {
+                fx = Math.max(0, Math.min(0.95f, startFx + (e.getRawX() - startX) / m.widthPixels));
+                fy = Math.max(0, Math.min(0.95f, startFy + (e.getRawY() - startY) / m.heightPixels));
+                place(this);
+            }
         }
-        @Override public boolean onTouchEvent(MotionEvent e) {
+
+        private void play(MotionEvent e) {
             int a = e.getActionMasked();
             if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) {
-                kx = 0;
-                ky = 0;
-            } else {
+                release();
+            } else if (stick()) {
+                pressed = true;
                 float r = getWidth() / 2f;
                 kx = (e.getX() - r) / r;
                 ky = (e.getY() - r) / r;
                 float len = (float) Math.hypot(kx, ky);
                 if (len > 1) { kx /= len; ky /= len; }
+            } else if (a == MotionEvent.ACTION_DOWN) {
+                pressed = true;
+            } else {
+                return;
             }
-            x = Math.round(128 + kx * 127);
-            y = Math.round(128 + ky * 127);
             send();
-            invalidate();
-            return true;
         }
     }
 
+    @Override public void onConfigurationChanged(Configuration config) {
+        super.onConfigurationChanged(config);
+        for (Control c : controls) place(c);
+    }
+
+    private void clear() {
+        closePanel();
+        editing = false;
+        selected = null;
+        for (Control c : controls) windows.removeView(c);
+        controls.clear();
+        if (pencil != null) windows.removeView(pencil);
+        pencil = null;
+    }
+
     @Override public void onDestroy() {
-        for (View v : views) windows.removeView(v);
+        clear();
         if (Shizuku.pingBinder()) Shizuku.unbindUserService(args, connection, true);
         super.onDestroy();
     }
