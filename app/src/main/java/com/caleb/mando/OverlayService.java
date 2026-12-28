@@ -4,6 +4,12 @@ import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.Service;
+import android.app.usage.UsageEvents;
+import android.app.usage.UsageStatsManager;
+import android.os.Handler;
+import android.os.Looper;
+import java.util.HashSet;
+import java.util.Set;
 import android.content.ComponentName;
 import android.content.Intent;
 import android.content.ServiceConnection;
@@ -48,6 +54,17 @@ public class OverlayService extends Service {
     private float alpha = 0.7f;
     private IPadService pad;
     private Shizuku.UserServiceArgs args;
+    private Set<String> allowed = new HashSet<>();
+    private String foreground = "";
+    private long lastCheck = 0;
+    private boolean visible = true;
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private final Runnable watcher = new Runnable() {
+        @Override public void run() {
+            updateVisibility();
+            handler.postDelayed(this, 700);
+        }
+    };
 
     private final ServiceConnection connection = new ServiceConnection() {
         @Override public void onServiceConnected(ComponentName name, IBinder binder) {
@@ -78,7 +95,41 @@ public class OverlayService extends Service {
         clear();
         load();
         showPencil();
+        allowed = new HashSet<>(getSharedPreferences("apps", MODE_PRIVATE)
+                .getStringSet(profile, new HashSet<>()));
+        visible = true;
+        lastCheck = System.currentTimeMillis() - 3600000;
+        handler.removeCallbacks(watcher);
+        watcher.run();
         return START_NOT_STICKY;
+    }
+
+    // ---------- Mostrar solo en las apps elegidas ----------
+
+    /** Sin apps elegidas, los controles se ven siempre. */
+    private void updateVisibility() {
+        if (!allowed.isEmpty()) {
+            long now = System.currentTimeMillis();
+            UsageEvents events = getSystemService(UsageStatsManager.class).queryEvents(lastCheck, now);
+            UsageEvents.Event event = new UsageEvents.Event();
+            while (events.getNextEvent(event)) {
+                if (event.getEventType() == UsageEvents.Event.MOVE_TO_FOREGROUND) {
+                    foreground = event.getPackageName();
+                }
+            }
+            lastCheck = now - 2000;
+        }
+        boolean show = allowed.isEmpty() || allowed.contains(foreground);
+        if (show == visible) return;
+        visible = show;
+        if (!show) {
+            if (editing) toggleEdit();
+            for (Control c : controls) c.release();
+            send();
+        }
+        int state = show ? View.VISIBLE : View.GONE;
+        for (Control c : controls) c.setVisibility(state);
+        if (pencil != null) pencil.setVisibility(state);
     }
 
     // ---------- Guardar y cargar ----------
@@ -396,6 +447,7 @@ public class OverlayService extends Service {
     }
 
     @Override public void onDestroy() {
+        handler.removeCallbacks(watcher);
         clear();
         if (Shizuku.pingBinder()) Shizuku.unbindUserService(args, connection, true);
         super.onDestroy();
