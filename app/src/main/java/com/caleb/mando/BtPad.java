@@ -14,15 +14,6 @@ import android.widget.Toast;
 /** El teléfono se presenta como mando Bluetooth HID. No necesita Shizuku (Android 9+). */
 @SuppressLint({"MissingPermission", "NewApi"})
 final class BtPad {
-    private static final int[] DESCRIPTOR = {
-        5,1, 9,5, 161,1, 133,1,
-        5,9, 25,1, 41,16, 21,0, 37,1, 117,1, 149,16, 129,2,
-        5,1, 9,48, 9,49, 9,50, 9,53, 21,0, 38,255,0, 117,8, 149,4, 129,2,
-        5,2, 9,197, 9,196, 21,0, 38,255,0, 117,8, 149,2, 129,2,
-        5,1, 9,57, 21,0, 37,7, 53,0, 70,59,1, 101,20, 117,4, 149,1, 129,66,
-        117,4, 149,1, 129,1, 101,0, 69,0,
-        192};
-
     private final Context context;
     private final BluetoothAdapter adapter;
     private BluetoothHidDevice hid;
@@ -69,8 +60,15 @@ final class BtPad {
             @Override public void onServiceConnected(int profile, BluetoothProfile proxy) {
                 if (closed) { adapter.closeProfileProxy(profile, proxy); return; }
                 hid = (BluetoothHidDevice) proxy;
-                byte[] bytes = new byte[DESCRIPTOR.length];
-                for (int i = 0; i < bytes.length; i++) bytes[i] = (byte) DESCRIPTOR[i];
+                // El mando lleva el identificador 1; teclado y ratón, 2 y 3
+                int at = 6;
+                byte[] bytes = new byte[Hid.PAD.length + 2 + Hid.KEYBOARD_MOUSE.length];
+                int n = 0;
+                for (int i = 0; i < Hid.PAD.length; i++) {
+                    if (i == at) { bytes[n++] = (byte) 133; bytes[n++] = 1; }
+                    bytes[n++] = (byte) Hid.PAD[i];
+                }
+                for (int b : Hid.KEYBOARD_MOUSE) bytes[n++] = (byte) b;
                 BluetoothHidDeviceAppSdpSettings sdp = new BluetoothHidDeviceAppSdpSettings(
                         "Mando Virtual", "Gamepad", "Caleb", (byte) 0x08, bytes);
                 if (!hid.registerApp(sdp, null, null, context.getMainExecutor(), callback)) {
@@ -82,10 +80,9 @@ final class BtPad {
         if (!ok) toast("Este teléfono no permite ser mando Bluetooth");
     }
 
-    void report(int buttons, int lx, int ly, int rx, int ry, int lt, int rt, int hat) {
-        last = new byte[] {(byte) buttons, (byte) (buttons >> 8), (byte) lx, (byte) ly,
-                (byte) rx, (byte) ry, (byte) lt, (byte) rt, (byte) hat};
-        if (hid != null && host != null) hid.sendReport(host, 1, last);
+    void write(int id, byte[] data) {
+        if (id == 1) last = data;
+        if (hid != null && host != null) hid.sendReport(host, id, data);
     }
 
     void close() {

@@ -8,20 +8,23 @@ import java.nio.charset.StandardCharsets;
 public class PadService extends IPadService.Stub {
     private Process hid;
     private OutputStream out;
-    private static final String DESCRIPTOR =
-        "5,1,9,5,161,1,5,9,25,1,41,16,21,0,37,1,117,1,149,16,129,2," +
-        "5,1,9,48,9,49,9,50,9,53,21,0,38,255,0,117,8,149,4,129,2," +
-        "5,2,9,197,9,196,21,0,38,255,0,117,8,149,2,129,2," +
-        "5,1,9,57,21,0,37,7,53,0,70,59,1,101,20,117,4,149,1,129,66,117,4,149,1,129,1,101,0,69,0,192";
+    private boolean keyboardMode;
 
-    @Override public synchronized boolean open() {
-        if (hid != null && hid.isAlive()) return true;
+    @Override public synchronized boolean open(boolean keyboard) {
+        if (hid != null && hid.isAlive() && keyboardMode == keyboard) return true;
+        if (hid != null) hid.destroy();
+        keyboardMode = keyboard;
         try {
             hid = new ProcessBuilder("hid", "-").redirectErrorStream(true)
                     .redirectOutput(ProcessBuilder.Redirect.to(new java.io.File("/dev/null"))).start();
             out = hid.getOutputStream();
-            send("{\"id\":1,\"command\":\"register\",\"name\":\"Mando Virtual\",\"vid\":4660,\"pid\":22136,"
-                    + "\"bus\":\"usb\",\"descriptor\":[" + DESCRIPTOR + "]}");
+            StringBuilder descriptor = new StringBuilder();
+            for (int b : keyboard ? Hid.KEYBOARD_MOUSE : Hid.PAD) {
+                if (descriptor.length() > 0) descriptor.append(',');
+                descriptor.append(b);
+            }
+            send("{\"id\":1,\"command\":\"register\",\"name\":\"Mando Virtual\",\"vid\":4660,\"pid\":"
+                    + (keyboard ? 22137 : 22136) + ",\"bus\":\"usb\",\"descriptor\":[" + descriptor + "]}");
             send("{\"id\":1,\"command\":\"delay\",\"duration\":500}");
             Thread.sleep(300);
             return hid.isAlive();
@@ -30,13 +33,15 @@ public class PadService extends IPadService.Stub {
         }
     }
 
-    @Override public synchronized void report(int buttons, int lx, int ly, int rx, int ry,
-                                             int lt, int rt, int hat) {
+    @Override public synchronized void write(byte[] data) {
         if (out == null) return;
+        StringBuilder report = new StringBuilder();
+        for (byte b : data) {
+            if (report.length() > 0) report.append(',');
+            report.append(b & 255);
+        }
         try {
-            send("{\"id\":1,\"command\":\"report\",\"report\":[" + (buttons & 255) + "," + ((buttons >> 8) & 255)
-                    + "," + lx + "," + ly + "," + rx + "," + ry
-                    + "," + lt + "," + rt + "," + hat + "]}");
+            send("{\"id\":1,\"command\":\"report\",\"report\":[" + report + "]}");
         } catch (IOException e) {
             out = null;
         }

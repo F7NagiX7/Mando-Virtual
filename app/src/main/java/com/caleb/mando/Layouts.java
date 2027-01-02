@@ -103,16 +103,45 @@ final class Layouts {
         }
     }
 
+    static boolean known(String type) { return TYPES.contains(type) || Hid.KEYS.contains(type); }
+
+    /** Convierte diseños de teclado y ratón con "buttons", "freeX" y "freeY" (rejilla de 120 x 54). */
+    private static JSONObject fromKeyboardFile(JSONObject in) throws JSONException {
+        JSONArray list = in.getJSONArray("buttons");
+        JSONArray out = new JSONArray().put(new JSONObject().put("type", "CAMARA").put("x", 0.38)
+                .put("y", 0.08).put("size", 0.78).put("shape", 2));
+        for (int i = 0; i < list.length() && out.length() < 60; i++) {
+            JSONObject b = list.getJSONObject(i);
+            String id = b.optString("id").split("_")[0];
+            String type;
+            if (id.equals("leftJoystick")) type = "LS";
+            else if (id.equals("btnMouseLMB")) type = "M_LEFT";
+            else if (id.equals("btnMouseRMB")) type = "M_RIGHT";
+            else if (id.startsWith("kb")) {
+                String key = id.substring(2).toUpperCase(java.util.Locale.US);
+                type = "K_" + (key.equals("LSHIFT") ? "SHIFT" : key.equals("LCTRL") ? "CTRL" : key);
+            } else continue;
+            if (!Hid.KEYS.contains(type) || !b.optBoolean("visible", true)) continue;
+            out.put(new JSONObject().put("type", type).put("x", b.optDouble("freeX", 40) / 100)
+                    .put("y", b.optDouble("freeY", 40) / 100).put("size", b.optDouble("width", 8) / 54)
+                    .put("aim", type.startsWith("M_")));
+        }
+        if (out.length() == 1) throw new JSONException("sin controles válidos");
+        return new JSONObject().put("gyro", 0).put("kbm", true).put("controls", out);
+    }
+
     /** Revisa un archivo importado y descarta lo que no se reconoce. */
     static JSONObject check(String text) throws JSONException {
         JSONObject in = new JSONObject(text);
+        if (in.has("buttons")) return fromKeyboardFile(in);
         JSONArray list = in.getJSONArray("controls");
         JSONArray good = new JSONArray();
         for (int i = 0; i < list.length() && good.length() < 60; i++) {
             JSONObject o = list.getJSONObject(i);
-            if (TYPES.contains(o.optString("type"))) good.put(o);
+            if (known(o.optString("type"))) good.put(o);
         }
         if (good.length() == 0) throw new JSONException("sin controles válidos");
-        return new JSONObject().put("gyro", in.optInt("gyro", 0)).put("controls", good);
+        return new JSONObject().put("gyro", in.optInt("gyro", 0)).put("kbm", in.optBoolean("kbm"))
+                .put("controls", good);
     }
 }
