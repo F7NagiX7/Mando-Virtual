@@ -15,6 +15,16 @@ import android.net.Uri;
 import android.os.Bundle;
 import android.provider.Settings;
 import android.widget.Button;
+import android.view.View;
+import android.widget.EditText;
+import android.widget.ScrollView;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import org.json.JSONException;
+import org.json.JSONObject;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -30,15 +40,15 @@ public class MainActivity extends Activity {
         title.setText("Mando Virtual (prueba)\n1) Abre Shizuku y actívalo\n2) Elige un apartado");
         title.setTextSize(18);
         root.addView(title);
-        root.addView(section("Juegos GeForce NOW", "gfn"));
-        root.addView(picker("Elegir apps para GeForce NOW", "gfn"));
-        root.addView(section("Juegos Android", "android"));
-        root.addView(picker("Elegir apps para juegos Android", "android"));
+        addSection(root, "Juegos GeForce NOW", "gfn");
+        addSection(root, "Juegos Android", "android");
         Button stop = new Button(this);
         stop.setText("Apagar mando");
         stop.setOnClickListener(v -> stopService(new Intent(this, OverlayService.class)));
         root.addView(stop);
-        setContentView(root);
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(root);
+        setContentView(scroll);
     }
 
     private Button section(String label, String profile) {
@@ -46,6 +56,111 @@ public class MainActivity extends Activity {
         b.setText(label);
         b.setOnClickListener(v -> start(profile));
         return b;
+    }
+
+    private String target = "android";
+
+    private void addSection(LinearLayout root, String title, String section) {
+        root.addView(section(title, section));
+        root.addView(picker("Elegir apps", section));
+        LinearLayout row = new LinearLayout(this);
+        row.addView(small("Perfiles", v -> profiles(section)));
+        row.addView(small("Importar", v -> file(section, Intent.ACTION_OPEN_DOCUMENT, 2)));
+        row.addView(small("Exportar", v -> file(section, Intent.ACTION_CREATE_DOCUMENT, 3)));
+        root.addView(row);
+    }
+
+    private Button small(String label, View.OnClickListener action) {
+        Button b = new Button(this);
+        b.setText(label);
+        b.setOnClickListener(action);
+        return b;
+    }
+
+    /** Vuelve a cargar los controles si ya están en pantalla. */
+    private void changed(String message) {
+        stopService(new Intent(this, OverlayService.class));
+        toast(message + ". Toca el apartado para verlo");
+    }
+
+    private void profiles(String section) {
+        String[] names = Layouts.names(this, section).toArray(new String[0]);
+        String current = Layouts.current(this, section);
+        new AlertDialog.Builder(this)
+                .setTitle("Perfil actual: " + current)
+                .setItems(names, (d, i) -> {
+                    stopService(new Intent(this, OverlayService.class));
+                    Layouts.select(this, section, names[i]);
+                    changed("Perfil " + names[i]);
+                })
+                .setPositiveButton("Nuevo", (d, w) -> newProfile(section))
+                .setNegativeButton("Borrar actual", (d, w) -> {
+                    if (current.equals(Layouts.MAIN)) { toast("El perfil principal no se borra"); return; }
+                    stopService(new Intent(this, OverlayService.class));
+                    Layouts.delete(this, section, current);
+                    changed("Perfil borrado");
+                })
+                .show();
+    }
+
+    private void newProfile(String section) {
+        EditText input = new EditText(this);
+        input.setHint("Ej.: Warzone");
+        new AlertDialog.Builder(this)
+                .setTitle("Nombre (copia del perfil actual)")
+                .setView(input)
+                .setPositiveButton("Crear", (d, w) -> {
+                    String name = input.getText().toString().trim();
+                    if (name.isEmpty()) return;
+                    stopService(new Intent(this, OverlayService.class));
+                    Layouts.save(this, section, name, Layouts.load(this, section));
+                    Layouts.select(this, section, name);
+                    changed("Perfil creado");
+                })
+                .show();
+    }
+
+    private void file(String section, String action, int request) {
+        target = section;
+        Intent intent = new Intent(action).addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType(request == 3 ? "application/json" : "*/*");
+        if (request == 3) intent.putExtra(Intent.EXTRA_TITLE, Layouts.current(this, section) + ".json");
+        startActivityForResult(intent, request);
+    }
+
+    @Override protected void onSaveInstanceState(Bundle state) {
+        super.onSaveInstanceState(state);
+        state.putString("target", target);
+    }
+
+    @Override protected void onActivityResult(int request, int result, Intent data) {
+        if (result != RESULT_OK || data == null || data.getData() == null) return;
+        Uri uri = data.getData();
+        try {
+            if (request == 3) {
+                try (OutputStream out = getContentResolver().openOutputStream(uri, "wt")) {
+                    out.write(Layouts.load(this, target).toString(2).getBytes(StandardCharsets.UTF_8));
+                }
+                toast("Controles exportados");
+                return;
+            }
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            try (InputStream in = getContentResolver().openInputStream(uri)) {
+                byte[] buffer = new byte[4096];
+                for (int n; (n = in.read(buffer)) > 0; ) {
+                    bytes.write(buffer, 0, n);
+                    if (bytes.size() > 200000) throw new IOException("archivo muy grande");
+                }
+            }
+            JSONObject layout = Layouts.check(new String(bytes.toByteArray(), StandardCharsets.UTF_8));
+            stopService(new Intent(this, OverlayService.class));
+            String name = "Importado " + Layouts.names(this, target).size();
+            Layouts.save(this, target, name, layout);
+            Layouts.select(this, target, name);
+            changed("Importado como " + name);
+        } catch (IOException | JSONException e) {
+            toast("Ese archivo no es un diseño de Mando Virtual");
+        }
     }
 
     private Button picker(String label, String profile) {

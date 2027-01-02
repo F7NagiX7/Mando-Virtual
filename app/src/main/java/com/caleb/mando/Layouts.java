@@ -1,0 +1,94 @@
+package com.caleb.mando;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.Iterator;
+import java.util.List;
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
+/** Perfiles guardados. Cada apartado (gfn, android) tiene varios, en JSON. */
+final class Layouts {
+    static final List<String> TYPES = Collections.unmodifiableList(Arrays.asList(
+            "LS", "RS", "A", "B", "X", "Y", "LB", "RB", "LT", "RT",
+            "L3", "R3", "SELECT", "START", "UP", "DOWN", "LEFT", "RIGHT"));
+    static final String MAIN = "Principal";
+
+    private static SharedPreferences prefs(Context c) {
+        return c.getSharedPreferences("layouts", Context.MODE_PRIVATE);
+    }
+
+    static String current(Context c, String section) {
+        return prefs(c).getString(section + ":current", MAIN);
+    }
+
+    static void select(Context c, String section, String name) {
+        prefs(c).edit().putString(section + ":current", name).apply();
+    }
+
+    static List<String> names(Context c, String section) {
+        List<String> names = new ArrayList<>();
+        names.add(MAIN);
+        String start = section + "/";
+        for (String key : prefs(c).getAll().keySet()) {
+            if (key.startsWith(start) && !key.equals(start + MAIN)) names.add(key.substring(start.length()));
+        }
+        return names;
+    }
+
+    static JSONObject load(Context c, String section) {
+        String saved = prefs(c).getString(section + "/" + current(c, section), null);
+        try {
+            return saved != null ? new JSONObject(saved) : defaults(c, section);
+        } catch (JSONException e) {
+            return defaults(c, section);
+        }
+    }
+
+    static void save(Context c, String section, String name, JSONObject layout) {
+        prefs(c).edit().putString(section + "/" + name, layout.toString()).apply();
+    }
+
+    static void delete(Context c, String section, String name) {
+        prefs(c).edit().remove(section + "/" + name).apply();
+        select(c, section, MAIN);
+    }
+
+    /** Diseño inicial. Conserva el que se guardó con la versión anterior. */
+    static JSONObject defaults(Context c, String section) {
+        String old = current(c, section).equals(MAIN) ? prefs(c).getString(section, null) : null;
+        if (old == null) {
+            old = "LS,0.05,0.52,0.38;RS,0.62,0.55,0.34;A,0.86,0.62,0.15;B,0.92,0.45,0.15;X,0.80,0.45,0.15;"
+                    + "Y,0.86,0.28,0.15;LT,0.05,0.08,0.15;RT,0.86,0.06,0.15;START,0.55,0.04,0.12";
+        }
+        try {
+            JSONArray controls = new JSONArray();
+            for (String item : old.split(";")) {
+                String[] f = item.split(",");
+                if (f.length != 4) continue;
+                controls.put(new JSONObject().put("type", f[0]).put("x", Double.parseDouble(f[1]))
+                        .put("y", Double.parseDouble(f[2])).put("size", Double.parseDouble(f[3])));
+            }
+            return new JSONObject().put("gyro", 0).put("controls", controls);
+        } catch (JSONException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    /** Revisa un archivo importado y descarta lo que no se reconoce. */
+    static JSONObject check(String text) throws JSONException {
+        JSONObject in = new JSONObject(text);
+        JSONArray list = in.getJSONArray("controls");
+        JSONArray good = new JSONArray();
+        for (int i = 0; i < list.length() && good.length() < 60; i++) {
+            JSONObject o = list.getJSONObject(i);
+            if (TYPES.contains(o.optString("type"))) good.put(o);
+        }
+        if (good.length() == 0) throw new JSONException("sin controles válidos");
+        return new JSONObject().put("gyro", in.optInt("gyro", 0)).put("controls", good);
+    }
+}

@@ -13,7 +13,16 @@ import java.util.Set;
 import android.content.ComponentName;
 import android.content.Intent;
 import android.content.ServiceConnection;
-import android.content.SharedPreferences;
+import android.hardware.Sensor;
+import android.hardware.SensorEvent;
+import android.hardware.SensorEventListener;
+import android.hardware.SensorManager;
+import android.view.Surface;
+import android.widget.EditText;
+import java.util.Arrays;
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
 import android.content.res.Configuration;
 import android.graphics.Canvas;
 import android.graphics.Color;
@@ -35,14 +44,9 @@ import java.util.Locale;
 import rikka.shizuku.Shizuku;
 
 public class OverlayService extends Service {
-    // Todos los controles que se pueden añadir
-    private static final String[] TYPES = {
-        "LS", "RS", "A", "B", "X", "Y", "LB", "RB", "LT", "RT",
-        "L3", "R3", "SELECT", "START", "UP", "DOWN", "LEFT", "RIGHT"
-    };
-    private static final String DEFAULT_LAYOUT =
-        "LS,0.05,0.52,0.38;RS,0.62,0.55,0.34;A,0.86,0.62,0.15;B,0.92,0.45,0.15;X,0.80,0.45,0.15;"
-        + "Y,0.86,0.28,0.15;LT,0.05,0.08,0.15;RT,0.86,0.06,0.15;START,0.55,0.04,0.12";
+    private static final int[] COLORS = {0xFFFFFF, 0xFF5252, 0x448AFF, 0x69F0AE, 0xFFD740, 0xE040FB, 0x202020};
+    private static final String[] SHAPES = {"círculo", "cuadrado", "ancho"};
+    private static final String[] GYRO = {"apagado", "bajo", "medio", "alto"};
 
     private WindowManager windows;
     private final List<Control> controls = new ArrayList<>();
@@ -51,7 +55,14 @@ public class OverlayService extends Service {
     private LinearLayout panel;
     private boolean editing = false;
     private String profile = "android";
-    private float alpha = 0.7f;
+    private String name = Layouts.MAIN;
+    private int gyro = 0;
+    private float gyroX = 0, gyroY = 0;
+    private SensorManager sensors;
+    private final SensorEventListener aim = new SensorEventListener() {
+        @Override public void onSensorChanged(SensorEvent e) { aim(e.values[0], e.values[1]); }
+        @Override public void onAccuracyChanged(Sensor sensor, int accuracy) { }
+    };
     private IPadService pad;
     private Shizuku.UserServiceArgs args;
     private Set<String> allowed = new HashSet<>();
@@ -85,6 +96,7 @@ public class OverlayService extends Service {
         startForeground(1, new Notification.Builder(this, "pad").setContentTitle("Mando activo")
                 .setSmallIcon(android.R.drawable.ic_media_play).build());
         windows = getSystemService(WindowManager.class);
+        sensors = getSystemService(SensorManager.class);
         args = new Shizuku.UserServiceArgs(new ComponentName(getPackageName(), PadService.class.getName()))
                 .daemon(false).processNameSuffix("pad").version(2);
         Shizuku.bindUserService(args, connection);
@@ -130,27 +142,63 @@ public class OverlayService extends Service {
         int state = show ? View.VISIBLE : View.GONE;
         for (Control c : controls) c.setVisibility(state);
         if (pencil != null) pencil.setVisibility(state);
+        updateSensor();
     }
 
     // ---------- Guardar y cargar ----------
 
-    private SharedPreferences prefs() { return getSharedPreferences("layouts", MODE_PRIVATE); }
-
     private void load() {
-        alpha = prefs().getFloat(profile + "_alpha", 0.7f);
-        String saved = prefs().getString(profile, DEFAULT_LAYOUT);
-        for (String item : saved.split(";")) {
-            String[] f = item.split(",");
-            if (f.length == 4) add(f[0], Float.parseFloat(f[1]), Float.parseFloat(f[2]), Float.parseFloat(f[3]));
+        name = Layouts.current(this, profile);
+        show(Layouts.load(this, profile));
+    }
+
+    private void show(JSONObject layout) {
+        gyro = Math.max(0, Math.min(3, layout.optInt("gyro", 0)));
+        JSONArray list = layout.optJSONArray("controls");
+        for (int i = 0; list != null && i < list.length(); i++) {
+            JSONObject o = list.optJSONObject(i);
+            if (o != null && Layouts.TYPES.contains(o.optString("type"))) add(o);
         }
+        updateSensor();
     }
 
     private void save() {
-        StringBuilder out = new StringBuilder();
-        for (Control c : controls) {
-            out.append(String.format(Locale.US, "%s,%.4f,%.4f,%.4f;", c.type, c.fx, c.fy, c.size));
+        try {
+            JSONArray list = new JSONArray();
+            for (Control c : controls) list.put(c.toJson());
+            Layouts.save(this, profile, name, new JSONObject().put("gyro", gyro).put("controls", list));
+        } catch (JSONException e) {
+            toast("No se pudo guardar");
         }
-        prefs().edit().putString(profile, out.toString()).putFloat(profile + "_alpha", alpha).apply();
+    }
+
+    // ---------- Giroscopio (apunta con el joystick derecho) ----------
+
+    private void updateSensor() {
+        sensors.unregisterListener(aim);
+        gyroX = 0;
+        gyroY = 0;
+        Sensor sensor = sensors.getDefaultSensor(Sensor.TYPE_GYROSCOPE);
+        if (gyro > 0 && visible && !editing && sensor != null) {
+            sensors.registerListener(aim, sensor, SensorManager.SENSOR_DELAY_GAME);
+        }
+    }
+
+    private void aim(float deviceX, float deviceY) {
+        int rotation = windows.getDefaultDisplay().getRotation();
+        float sign = rotation == Surface.ROTATION_270 ? -1 : 1;
+        float x = stickFromRate(-deviceX * sign), y = stickFromRate(deviceY * sign);
+        if (x == gyroX && y == gyroY) return;
+        gyroX = x;
+        gyroY = y;
+        send();
+    }
+
+    /** Salta la zona muerta del juego y limita a 1. */
+    private float stickFromRate(float rate) {
+        if (Math.abs(rate) < 0.05f) return 0;
+        float v = Math.signum(rate) * (0.12f + Math.abs(rate) * gyro * 0.25f);
+        return Math.max(-1, Math.min(1, v));
     }
 
     // ---------- Ventanas ----------
@@ -169,16 +217,17 @@ public class OverlayService extends Service {
     private void place(Control c) {
         DisplayMetrics m = getResources().getDisplayMetrics();
         int px = Math.round(c.size * Math.min(m.widthPixels, m.heightPixels));
+        int wide = c.shape == 2 ? px * 18 / 10 : px;
         WindowManager.LayoutParams p = (WindowManager.LayoutParams) c.getLayoutParams();
-        p.width = px;
+        p.width = wide;
         p.height = px;
         p.x = Math.round(c.fx * m.widthPixels);
         p.y = Math.round(c.fy * m.heightPixels);
         windows.updateViewLayout(c, p);
     }
 
-    private Control add(String type, float fx, float fy, float size) {
-        Control c = new Control(type, fx, fy, size);
+    private Control add(JSONObject o) {
+        Control c = new Control(o);
         windows.addView(c, params(1, 1));
         controls.add(c);
         place(c);
@@ -210,6 +259,7 @@ public class OverlayService extends Service {
             toast("Diseño guardado");
         }
         for (Control c : controls) c.invalidate();
+        updateSensor();
     }
 
     private Button button(String text, View.OnClickListener action) {
@@ -250,12 +300,15 @@ public class OverlayService extends Service {
         LinearLayout root = newPanel();
         LinearLayout first = row(root);
         first.addView(button("+ Añadir", v -> showAddPanel()));
+        first.addView(button("Editar botón", v -> showEditPanel()));
+        first.addView(button("Duplicar", v -> duplicate()));
         first.addView(button("Borrar", v -> delete()));
-        first.addView(button("Más grande", v -> resize(1.1f)));
-        first.addView(button("Más chico", v -> resize(0.9f)));
         LinearLayout second = row(root);
-        second.addView(button("Más visible", v -> fade(0.1f)));
-        second.addView(button("Más transparente", v -> fade(-0.1f)));
+        second.addView(button("Giroscopio: " + GYRO[gyro], v -> {
+            gyro = (gyro + 1) % GYRO.length;
+            if (sensors.getDefaultSensor(Sensor.TYPE_GYROSCOPE) == null) toast("Este teléfono no tiene giroscopio");
+            showMainPanel();
+        }));
         second.addView(button("Restablecer", v -> reset()));
         second.addView(button("Guardar", v -> toggleEdit()));
         showPanel();
@@ -264,17 +317,97 @@ public class OverlayService extends Service {
     private void showAddPanel() {
         LinearLayout root = newPanel();
         LinearLayout current = null;
-        for (int i = 0; i < TYPES.length; i++) {
+        for (int i = 0; i < Layouts.TYPES.size(); i++) {
             if (i % 6 == 0) current = row(root);
-            String type = TYPES[i];
+            String type = Layouts.TYPES.get(i);
             current.addView(button(type, v -> {
-                selected = add(type, 0.42f, 0.12f, type.endsWith("S") && type.length() == 2 ? 0.34f : 0.15f);
+                try {
+                    selected = add(new JSONObject().put("type", type).put("x", 0.42).put("y", 0.12)
+                            .put("size", type.equals("LS") || type.equals("RS") ? 0.34 : 0.15));
+                } catch (JSONException ignored) { }
                 for (Control c : controls) c.invalidate();
                 showMainPanel();
             }));
         }
         root.addView(button("Volver", v -> showMainPanel()));
         showPanel();
+    }
+
+    private void showEditPanel() {
+        Control c = selected;
+        if (c == null) { toast("Primero toca un botón"); return; }
+        LinearLayout root = newPanel();
+        LinearLayout first = row(root);
+        first.addView(button("Más grande", v -> resize(c, 1.1f)));
+        first.addView(button("Más chico", v -> resize(c, 0.9f)));
+        first.addView(button("Más visible", v -> fade(c, 0.1f)));
+        first.addView(button("Más transparente", v -> fade(c, -0.1f)));
+        LinearLayout second = row(root);
+        second.addView(button("Forma: " + SHAPES[c.shape], v -> {
+            c.shape = (c.shape + 1) % SHAPES.length;
+            place(c);
+            showEditPanel();
+        }));
+        second.addView(button("Color", v -> {
+            int i = 0;
+            while (i < COLORS.length && COLORS[i] != c.color) i++;
+            c.color = COLORS[(i + 1) % COLORS.length];
+            c.invalidate();
+        }));
+        second.addView(button("Icono: " + (c.icon.isEmpty() ? "ninguno" : c.icon), v -> {
+            int i = Arrays.asList(Icons.NAMES).indexOf(c.icon);
+            c.icon = Icons.NAMES[(i + 1) % Icons.NAMES.length];
+            c.invalidate();
+            showEditPanel();
+        }));
+        second.addView(button("Texto", v -> showTextPanel(c)));
+        LinearLayout third = row(root);
+        if (c.stick()) {
+            third.addView(button(String.format(Locale.US, "Sensibilidad: %.1f", c.sens), v -> {
+                c.sens = c.sens >= 2f ? 0.6f : c.sens + 0.2f;
+                showEditPanel();
+            }));
+        } else {
+            third.addView(button(c.toggle ? "Modo: fijo (toca y queda)" : "Modo: mantener", v -> {
+                c.toggle = !c.toggle;
+                showEditPanel();
+            }));
+        }
+        third.addView(button("Volver", v -> showMainPanel()));
+        showPanel();
+    }
+
+    /** Esta ventana sí toma el foco, para poder escribir. */
+    private void showTextPanel(Control c) {
+        LinearLayout root = newPanel();
+        EditText input = new EditText(this);
+        input.setText(c.label);
+        input.setHint(c.type);
+        input.setTextColor(Color.WHITE);
+        input.setSingleLine();
+        input.setMinWidth(500);
+        root.addView(input);
+        root.addView(button("Listo", v -> {
+            String text = input.getText().toString().trim();
+            c.label = text.length() > 10 ? text.substring(0, 10) : text;
+            c.invalidate();
+            showEditPanel();
+        }));
+        WindowManager.LayoutParams p = params(WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.WRAP_CONTENT);
+        p.flags = WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL;
+        p.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+        windows.addView(panel, p);
+    }
+
+    private void duplicate() {
+        if (selected == null) { toast("Primero toca un botón"); return; }
+        try {
+            JSONObject o = selected.toJson();
+            o.put("x", Math.min(0.9, selected.fx + 0.08));
+            selected = add(o);
+        } catch (JSONException ignored) { }
+        for (Control c : controls) c.invalidate();
     }
 
     private void delete() {
@@ -284,23 +417,22 @@ public class OverlayService extends Service {
         selected = null;
     }
 
-    private void resize(float factor) {
-        if (selected == null) { toast("Primero toca un botón"); return; }
-        selected.size = Math.max(0.08f, Math.min(0.6f, selected.size * factor));
-        place(selected);
+    private void resize(Control c, float factor) {
+        c.size = Math.max(0.08f, Math.min(0.6f, c.size * factor));
+        place(c);
     }
 
-    private void fade(float step) {
-        alpha = Math.max(0.2f, Math.min(1f, alpha + step));
-        for (Control c : controls) c.invalidate();
+    private void fade(Control c, float step) {
+        c.alpha = Math.max(0.15f, Math.min(1f, c.alpha + step));
+        c.invalidate();
     }
 
     private void reset() {
         for (Control c : controls) windows.removeView(c);
         controls.clear();
         selected = null;
-        prefs().edit().remove(profile).remove(profile + "_alpha").apply();
-        load();
+        show(Layouts.defaults(this, profile));
+        showMainPanel();
     }
 
     // ---------- Estado del mando ----------
@@ -308,10 +440,11 @@ public class OverlayService extends Service {
     private void send() {
         if (pad == null) return;
         int buttons = 0, lx = 128, ly = 128, rx = 128, ry = 128, lt = 0, rt = 0;
+        float sx = gyroX, sy = gyroY;
         boolean up = false, down = false, left = false, right = false;
         for (Control c : controls) {
-            if (c.type.equals("LS") && c.pressed) { lx = axis(c.kx); ly = axis(c.ky); }
-            if (c.type.equals("RS") && c.pressed) { rx = axis(c.kx); ry = axis(c.ky); }
+            if (c.type.equals("LS") && c.pressed) { lx = axis(c.kx * c.sens); ly = axis(c.ky * c.sens); }
+            if (c.type.equals("RS") && c.pressed) { sx += c.kx * c.sens; sy += c.ky * c.sens; }
             if (!c.pressed) continue;
             switch (c.type) {
                 case "A": buttons |= 1; break;
@@ -333,12 +466,14 @@ public class OverlayService extends Service {
                 default: break;
             }
         }
+        rx = axis(sx);
+        ry = axis(sy);
         try {
             pad.report(buttons, lx, ly, rx, ry, lt, rt, hat(up, down, left, right));
         } catch (RemoteException ignored) { }
     }
 
-    private static int axis(float v) { return Math.round(128 + v * 127); }
+    private static int axis(float v) { return Math.round(128 + Math.max(-1, Math.min(1, v)) * 127); }
 
     /** 0 = arriba y sigue en sentido horario; 8 = suelto. */
     private static int hat(boolean up, boolean down, boolean left, boolean right) {
@@ -354,40 +489,70 @@ public class OverlayService extends Service {
 
     private class Control extends View {
         final String type;
-        float fx, fy, size;
+        float fx, fy, size, alpha, sens;
+        int shape, color;
+        String icon, label;
+        boolean toggle;
         float kx = 0, ky = 0;
         boolean pressed = false;
         private float startX, startY, startFx, startFy;
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
 
-        Control(String type, float fx, float fy, float size) {
+        Control(JSONObject o) {
             super(OverlayService.this);
-            this.type = type;
-            this.fx = fx;
-            this.fy = fy;
-            this.size = size;
+            type = o.optString("type");
+            fx = clamp(o.optDouble("x", 0.4), 0, 0.95);
+            fy = clamp(o.optDouble("y", 0.4), 0, 0.95);
+            size = clamp(o.optDouble("size", 0.15), 0.08, 0.6);
+            alpha = clamp(o.optDouble("alpha", 0.7), 0.15, 1);
+            sens = clamp(o.optDouble("sens", 1), 0.4, 2);
+            shape = Math.max(0, Math.min(2, o.optInt("shape", 0)));
+            color = o.optInt("color", 0xFFFFFF) & 0xFFFFFF;
+            icon = o.optString("icon", "");
+            label = o.optString("label", "");
+            toggle = o.optBoolean("toggle", false);
         }
 
-        private boolean stick() { return type.equals("LS") || type.equals("RS"); }
+        private float clamp(double v, double min, double max) {
+            return (float) (Double.isNaN(v) ? min : Math.max(min, Math.min(max, v)));
+        }
+
+        JSONObject toJson() throws JSONException {
+            return new JSONObject().put("type", type).put("x", fx).put("y", fy).put("size", size)
+                    .put("alpha", alpha).put("sens", sens).put("shape", shape).put("color", color)
+                    .put("icon", icon).put("label", label).put("toggle", toggle);
+        }
+
+        boolean stick() { return type.equals("LS") || type.equals("RS"); }
 
         void release() { pressed = false; kx = 0; ky = 0; }
 
-        private int color(int a, int r, int g, int b) { return Color.argb(Math.round(a * alpha), r, g, b); }
+        private int tint(int a, int rgb) { return (Math.round(a * alpha) << 24) | rgb; }
+
+        private void body(Canvas c) {
+            if (shape == 0) c.drawOval(0, 0, getWidth(), getHeight(), paint);
+            else c.drawRoundRect(0, 0, getWidth(), getHeight(), getHeight() / 5f, getHeight() / 5f, paint);
+        }
 
         @Override protected void onDraw(Canvas c) {
-            float r = getWidth() / 2f;
-            paint.setColor(editing && selected == this ? color(255, 255, 190, 0)
-                    : stick() ? color(100, 255, 255, 255)
-                    : pressed ? color(255, 80, 200, 120) : color(160, 255, 255, 255));
-            c.drawCircle(r, r, r, paint);
+            float cx = getWidth() / 2f, cy = getHeight() / 2f;
+            paint.setColor(editing && selected == this ? tint(255, 0xFFBE00)
+                    : stick() ? tint(100, color)
+                    : pressed ? tint(255, 0x50C878) : tint(170, color));
+            body(c);
             if (stick()) {
-                paint.setColor(color(230, 255, 255, 255));
-                c.drawCircle(r + kx * r * 0.6f, r + ky * r * 0.6f, r * 0.35f, paint);
+                paint.setColor(tint(230, color));
+                c.drawCircle(cx + kx * cx * 0.6f, cy + ky * cy * 0.6f, cy * 0.35f, paint);
             }
-            paint.setColor(color(255, 0, 0, 0));
+            paint.setColor(tint(255, color == 0x202020 ? 0xFFFFFF : 0x000000));
+            if (!icon.isEmpty()) {
+                Icons.draw(c, icon, cx, cy, cy * 0.6f, paint);
+                return;
+            }
+            String text = label.isEmpty() ? type : label;
             paint.setTextAlign(Paint.Align.CENTER);
-            paint.setTextSize(getWidth() / (type.length() > 2 ? 4.5f : 3f));
-            c.drawText(type, r, r + paint.getTextSize() / 3f, paint);
+            paint.setTextSize(getHeight() / (text.length() > 2 ? 4.5f : 3f));
+            c.drawText(text, cx, cy + paint.getTextSize() / 3f, paint);
         }
 
         @Override public boolean onTouchEvent(MotionEvent e) {
@@ -414,13 +579,19 @@ public class OverlayService extends Service {
 
         private void play(MotionEvent e) {
             int a = e.getActionMasked();
+            if (toggle && !stick()) {
+                if (a != MotionEvent.ACTION_DOWN) return;
+                pressed = !pressed;
+                send();
+                return;
+            }
             if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) {
                 release();
             } else if (stick()) {
                 pressed = true;
-                float r = getWidth() / 2f;
-                kx = (e.getX() - r) / r;
-                ky = (e.getY() - r) / r;
+                float cx = getWidth() / 2f, cy = getHeight() / 2f;
+                kx = (e.getX() - cx) / cx;
+                ky = (e.getY() - cy) / cy;
                 float len = (float) Math.hypot(kx, ky);
                 if (len > 1) { kx /= len; ky /= len; }
             } else if (a == MotionEvent.ACTION_DOWN) {
@@ -449,6 +620,7 @@ public class OverlayService extends Service {
 
     @Override public void onDestroy() {
         handler.removeCallbacks(watcher);
+        sensors.unregisterListener(aim);
         clear();
         if (Shizuku.pingBinder()) Shizuku.unbindUserService(args, connection, true);
         super.onDestroy();
