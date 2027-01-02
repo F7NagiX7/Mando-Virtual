@@ -1,6 +1,8 @@
 package com.caleb.mando;
 
+import android.Manifest;
 import android.app.Activity;
+import android.os.Build;
 import android.app.AlertDialog;
 import android.app.AppOpsManager;
 import android.content.SharedPreferences;
@@ -42,6 +44,7 @@ public class MainActivity extends Activity {
         root.addView(title);
         addSection(root, "Juegos GeForce NOW", "gfn");
         addSection(root, "Juegos Android", "android");
+        addSection(root, "Mando para laptop (Bluetooth)", "laptop");
         Button stop = new Button(this);
         stop.setText("Apagar mando");
         stop.setOnClickListener(v -> stopService(new Intent(this, OverlayService.class)));
@@ -62,7 +65,7 @@ public class MainActivity extends Activity {
 
     private void addSection(LinearLayout root, String title, String section) {
         root.addView(section(title, section));
-        root.addView(picker("Elegir apps", section));
+        if (!section.equals("laptop")) root.addView(picker("Elegir apps", section));
         LinearLayout row = new LinearLayout(this);
         row.addView(small("Perfiles", v -> profiles(section)));
         row.addView(small("Importar", v -> file(section, Intent.ACTION_OPEN_DOCUMENT, 2)));
@@ -163,6 +166,24 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void startLaptop() {
+        if (Build.VERSION.SDK_INT < 28) { toast("Necesita Android 9 o más nuevo"); return; }
+        if (!Settings.canDrawOverlays(this)) {
+            startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    Uri.parse("package:" + getPackageName())));
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= 31
+                && checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[] {Manifest.permission.BLUETOOTH_CONNECT,
+                    Manifest.permission.BLUETOOTH_ADVERTISE}, 4);
+            toast("Acepta el permiso y vuelve a tocar");
+            return;
+        }
+        stopService(new Intent(this, OverlayService.class));
+        startActivity(new Intent(this, PadActivity.class));
+    }
+
     private Button picker(String label, String profile) {
         Button b = new Button(this);
         b.setText(label);
@@ -211,6 +232,10 @@ public class MainActivity extends Activity {
     }
 
     private void start(String profile) {
+        if (profile.equals("laptop")) {
+            startLaptop();
+            return;
+        }
         if (!getSharedPreferences("apps", MODE_PRIVATE).getStringSet(profile, new HashSet<>()).isEmpty()
                 && !hasUsageAccess()) {
             toast("Activa el acceso de uso para Mando Virtual y vuelve");

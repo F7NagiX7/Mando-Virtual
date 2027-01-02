@@ -64,6 +64,7 @@ public class OverlayService extends Service {
         @Override public void onAccuracyChanged(Sensor sensor, int accuracy) { }
     };
     private IPadService pad;
+    private BtPad bt;
     private Shizuku.UserServiceArgs args;
     private Set<String> allowed = new HashSet<>();
     private String foreground = "";
@@ -99,16 +100,25 @@ public class OverlayService extends Service {
         sensors = getSystemService(SensorManager.class);
         args = new Shizuku.UserServiceArgs(new ComponentName(getPackageName(), PadService.class.getName()))
                 .daemon(false).processNameSuffix("pad").version(2);
-        Shizuku.bindUserService(args, connection);
     }
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent != null && intent.getStringExtra("profile") != null) profile = intent.getStringExtra("profile");
         clear();
+        if ("laptop".equals(profile)) {
+            if (bt == null) {
+                bt = new BtPad(this);
+                bt.open();
+            }
+        } else {
+            if (bt != null) { bt.close(); bt = null; }
+            if (pad == null) Shizuku.bindUserService(args, connection);
+        }
         load();
         showPencil();
         allowed = new HashSet<>(getSharedPreferences("apps", MODE_PRIVATE)
                 .getStringSet(profile, new HashSet<>()));
+        if ("laptop".equals(profile)) allowed.clear();
         visible = true;
         lastCheck = System.currentTimeMillis() - 3600000;
         handler.removeCallbacks(watcher);
@@ -155,9 +165,13 @@ public class OverlayService extends Service {
     private void show(JSONObject layout) {
         gyro = Math.max(0, Math.min(3, layout.optInt("gyro", 0)));
         JSONArray list = layout.optJSONArray("controls");
-        for (int i = 0; list != null && i < list.length(); i++) {
-            JSONObject o = list.optJSONObject(i);
-            if (o != null && Layouts.TYPES.contains(o.optString("type"))) add(o);
+        // Las zonas de cámara van primero para que queden debajo de los botones
+        for (int pass = 0; pass < 2; pass++) {
+            for (int i = 0; list != null && i < list.length(); i++) {
+                JSONObject o = list.optJSONObject(i);
+                if (o != null && Layouts.TYPES.contains(o.optString("type"))
+                        && o.optString("type").equals("CAMARA") == (pass == 0)) add(o);
+            }
         }
         updateSensor();
     }
@@ -309,6 +323,13 @@ public class OverlayService extends Service {
             if (sensors.getDefaultSensor(Sensor.TYPE_GYROSCOPE) == null) toast("Este teléfono no tiene giroscopio");
             showMainPanel();
         }));
+        second.addView(button("Estilo móvil", v -> {
+            for (Control c : controls) windows.removeView(c);
+            controls.clear();
+            selected = null;
+            show(Layouts.mobile());
+            showMainPanel();
+        }));
         second.addView(button("Restablecer", v -> reset()));
         second.addView(button("Guardar", v -> toggleEdit()));
         showPanel();
@@ -322,8 +343,11 @@ public class OverlayService extends Service {
             String type = Layouts.TYPES.get(i);
             current.addView(button(type, v -> {
                 try {
+                    boolean camera = type.equals("CAMARA");
                     selected = add(new JSONObject().put("type", type).put("x", 0.42).put("y", 0.12)
-                            .put("size", type.equals("LS") || type.equals("RS") ? 0.34 : 0.15));
+                            .put("size", camera ? 0.6 : type.equals("LS") || type.equals("RS") ? 0.34 : 0.15)
+                            .put("shape", camera ? 2 : 0));
+                    if (camera) raiseButtons();
                 } catch (JSONException ignored) { }
                 for (Control c : controls) c.invalidate();
                 showMainPanel();
@@ -362,12 +386,18 @@ public class OverlayService extends Service {
         }));
         second.addView(button("Texto", v -> showTextPanel(c)));
         LinearLayout third = row(root);
-        if (c.stick()) {
+        if (c.stick() || c.camera()) {
             third.addView(button(String.format(Locale.US, "Sensibilidad: %.1f", c.sens), v -> {
                 c.sens = c.sens >= 2f ? 0.6f : c.sens + 0.2f;
                 showEditPanel();
             }));
         } else {
+            if (!c.camera()) {
+                third.addView(button(c.aim ? "Apunta al arrastrar: sí" : "Apunta al arrastrar: no", v -> {
+                    c.aim = !c.aim;
+                    showEditPanel();
+                }));
+            }
             third.addView(button(c.toggle ? "Modo: fijo (toca y queda)" : "Modo: mantener", v -> {
                 c.toggle = !c.toggle;
                 showEditPanel();
@@ -400,6 +430,15 @@ public class OverlayService extends Service {
         windows.addView(panel, p);
     }
 
+    private void raiseButtons() {
+        for (Control c : controls) {
+            if (c.camera()) continue;
+            WindowManager.LayoutParams p = (WindowManager.LayoutParams) c.getLayoutParams();
+            windows.removeViewImmediate(c);
+            windows.addView(c, p);
+        }
+    }
+
     private void duplicate() {
         if (selected == null) { toast("Primero toca un botón"); return; }
         try {
@@ -418,7 +457,7 @@ public class OverlayService extends Service {
     }
 
     private void resize(Control c, float factor) {
-        c.size = Math.max(0.08f, Math.min(0.6f, c.size * factor));
+        c.size = Math.max(0.08f, Math.min(c.camera() ? 1f : 0.6f, c.size * factor));
         place(c);
     }
 
@@ -438,7 +477,7 @@ public class OverlayService extends Service {
     // ---------- Estado del mando ----------
 
     private void send() {
-        if (pad == null) return;
+        if (pad == null && bt == null) return;
         int buttons = 0, lx = 128, ly = 128, rx = 128, ry = 128, lt = 0, rt = 0;
         float sx = gyroX, sy = gyroY;
         boolean up = false, down = false, left = false, right = false;
@@ -446,6 +485,8 @@ public class OverlayService extends Service {
             if (c.type.equals("LS") && c.pressed) { lx = axis(c.kx * c.sens); ly = axis(c.ky * c.sens); }
             if (c.type.equals("RS") && c.pressed) { sx += c.kx * c.sens; sy += c.ky * c.sens; }
             if (!c.pressed) continue;
+            sx += c.ax;
+            sy += c.ay;
             switch (c.type) {
                 case "A": buttons |= 1; break;
                 case "B": buttons |= 1 << 1; break;
@@ -468,6 +509,10 @@ public class OverlayService extends Service {
         }
         rx = axis(sx);
         ry = axis(sy);
+        if (bt != null) {
+            bt.report(buttons, lx, ly, rx, ry, lt, rt, hat(up, down, left, right));
+            return;
+        }
         try {
             pad.report(buttons, lx, ly, rx, ry, lt, rt, hat(up, down, left, right));
         } catch (RemoteException ignored) { }
@@ -492,7 +537,11 @@ public class OverlayService extends Service {
         float fx, fy, size, alpha, sens;
         int shape, color;
         String icon, label;
-        boolean toggle;
+        boolean toggle, aim;
+        float ax = 0, ay = 0;
+        private float lastX, lastY;
+        private long lastTime;
+        private final Runnable still = () -> { ax = 0; ay = 0; send(); };
         float kx = 0, ky = 0;
         boolean pressed = false;
         private float startX, startY, startFx, startFy;
@@ -503,7 +552,7 @@ public class OverlayService extends Service {
             type = o.optString("type");
             fx = clamp(o.optDouble("x", 0.4), 0, 0.95);
             fy = clamp(o.optDouble("y", 0.4), 0, 0.95);
-            size = clamp(o.optDouble("size", 0.15), 0.08, 0.6);
+            size = clamp(o.optDouble("size", 0.15), 0.08, type.equals("CAMARA") ? 1 : 0.6);
             alpha = clamp(o.optDouble("alpha", 0.7), 0.15, 1);
             sens = clamp(o.optDouble("sens", 1), 0.4, 2);
             shape = Math.max(0, Math.min(2, o.optInt("shape", 0)));
@@ -511,6 +560,7 @@ public class OverlayService extends Service {
             icon = o.optString("icon", "");
             label = o.optString("label", "");
             toggle = o.optBoolean("toggle", false);
+            aim = o.optBoolean("aim", false);
         }
 
         private float clamp(double v, double min, double max) {
@@ -520,12 +570,42 @@ public class OverlayService extends Service {
         JSONObject toJson() throws JSONException {
             return new JSONObject().put("type", type).put("x", fx).put("y", fy).put("size", size)
                     .put("alpha", alpha).put("sens", sens).put("shape", shape).put("color", color)
-                    .put("icon", icon).put("label", label).put("toggle", toggle);
+                    .put("icon", icon).put("label", label).put("toggle", toggle).put("aim", aim);
+        }
+
+        boolean camera() { return type.equals("CAMARA"); }
+
+        /** Convierte la velocidad del dedo en movimiento del joystick derecho. */
+        private void look(MotionEvent e) {
+            float x = e.getRawX(), y = e.getRawY();
+            long time = e.getEventTime();
+            if (e.getActionMasked() == MotionEvent.ACTION_MOVE) {
+                float full = getResources().getDisplayMetrics().density * Math.max(4, time - lastTime);
+                ax = push((x - lastX) / full * sens);
+                ay = push((y - lastY) / full * sens);
+                handler.removeCallbacks(still);
+                handler.postDelayed(still, 50);
+            }
+            lastX = x;
+            lastY = y;
+            lastTime = time;
+        }
+
+        private float push(float v) {
+            if (Math.abs(v) < 0.02f) return 0;
+            return Math.max(-1, Math.min(1, v + Math.signum(v) * 0.12f));
         }
 
         boolean stick() { return type.equals("LS") || type.equals("RS"); }
 
-        void release() { pressed = false; kx = 0; ky = 0; }
+        void release() {
+            handler.removeCallbacks(still);
+            pressed = false;
+            kx = 0;
+            ky = 0;
+            ax = 0;
+            ay = 0;
+        }
 
         private int tint(int a, int rgb) { return (Math.round(a * alpha) << 24) | rgb; }
 
@@ -537,6 +617,7 @@ public class OverlayService extends Service {
         @Override protected void onDraw(Canvas c) {
             float cx = getWidth() / 2f, cy = getHeight() / 2f;
             paint.setColor(editing && selected == this ? tint(255, 0xFFBE00)
+                    : camera() ? tint(editing ? 90 : 25, color)
                     : stick() ? tint(100, color)
                     : pressed ? tint(255, 0x50C878) : tint(170, color));
             body(c);
@@ -549,6 +630,7 @@ public class OverlayService extends Service {
                 Icons.draw(c, icon, cx, cy, cy * 0.6f, paint);
                 return;
             }
+            if (camera() && !editing) return;
             String text = label.isEmpty() ? type : label;
             paint.setTextAlign(Paint.Align.CENTER);
             paint.setTextSize(getHeight() / (text.length() > 2 ? 4.5f : 3f));
@@ -579,7 +661,20 @@ public class OverlayService extends Service {
 
         private void play(MotionEvent e) {
             int a = e.getActionMasked();
+            if (camera()) {
+                if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) {
+                    release();
+                } else {
+                    pressed = true;
+                    look(e);
+                }
+                send();
+                return;
+            }
+            if (aim && !stick()) look(e);
             if (toggle && !stick()) {
+                if (a == MotionEvent.ACTION_MOVE && aim) send();
+                if (a == MotionEvent.ACTION_UP) { ax = 0; ay = 0; send(); }
                 if (a != MotionEvent.ACTION_DOWN) return;
                 pressed = !pressed;
                 send();
@@ -596,7 +691,7 @@ public class OverlayService extends Service {
                 if (len > 1) { kx /= len; ky /= len; }
             } else if (a == MotionEvent.ACTION_DOWN) {
                 pressed = true;
-            } else {
+            } else if (!aim) {
                 return;
             }
             send();
@@ -622,7 +717,8 @@ public class OverlayService extends Service {
         handler.removeCallbacks(watcher);
         sensors.unregisterListener(aim);
         clear();
-        if (Shizuku.pingBinder()) Shizuku.unbindUserService(args, connection, true);
+        if (bt != null) bt.close();
+        else if (Shizuku.pingBinder()) Shizuku.unbindUserService(args, connection, true);
         super.onDestroy();
     }
 

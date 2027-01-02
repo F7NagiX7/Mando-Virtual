@@ -15,7 +15,7 @@ import org.json.JSONObject;
 final class Layouts {
     static final List<String> TYPES = Collections.unmodifiableList(Arrays.asList(
             "LS", "RS", "A", "B", "X", "Y", "LB", "RB", "LT", "RT",
-            "L3", "R3", "SELECT", "START", "UP", "DOWN", "LEFT", "RIGHT"));
+            "L3", "R3", "SELECT", "START", "UP", "DOWN", "LEFT", "RIGHT", "CAMARA"));
     static final String MAIN = "Principal";
 
     private static SharedPreferences prefs(Context c) {
@@ -72,6 +72,30 @@ final class Layouts {
                 if (f.length != 4) continue;
                 controls.put(new JSONObject().put("type", f[0]).put("x", Double.parseDouble(f[1]))
                         .put("y", Double.parseDouble(f[2])).put("size", Double.parseDouble(f[3])));
+            }
+            return new JSONObject().put("gyro", 0).put("controls", controls);
+        } catch (JSONException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    /** Distribución parecida a un shooter móvil, con los botones de un mando. */
+    static JSONObject mobile() {
+        String[] items = {
+            "CAMARA,0.40,0.10,0.75,,", "LS,0.05,0.55,0.38,,", "RT,0.80,0.52,0.20,disparo,aim",
+            "RT,0.04,0.28,0.14,disparo,", "LT,0.88,0.30,0.14,mira,aim", "A,0.90,0.62,0.13,saltar,",
+            "B,0.84,0.80,0.13,agacharse,", "X,0.70,0.78,0.12,recargar,", "Y,0.58,0.80,0.12,arma,",
+            "RB,0.72,0.34,0.11,granada,", "LB,0.62,0.34,0.11,chaleco,", "L3,0.14,0.34,0.12,correr,",
+            "R3,0.80,0.12,0.11,golpe,", "UP,0.30,0.06,0.10,,", "START,0.92,0.04,0.09,,",
+            "SELECT,0.18,0.04,0.09,,"};
+        try {
+            JSONArray controls = new JSONArray();
+            for (String item : items) {
+                String[] f = item.split(",", -1);
+                controls.put(new JSONObject().put("type", f[0]).put("x", Double.parseDouble(f[1]))
+                        .put("y", Double.parseDouble(f[2])).put("size", Double.parseDouble(f[3]))
+                        .put("icon", f[4]).put("aim", f[5].equals("aim"))
+                        .put("shape", f[0].equals("CAMARA") ? 2 : 0));
             }
             return new JSONObject().put("gyro", 0).put("controls", controls);
         } catch (JSONException e) {
